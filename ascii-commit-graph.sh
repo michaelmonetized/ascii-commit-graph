@@ -60,8 +60,8 @@ if $ISGIT; then
   DATES=$(git log --pretty=format:"%cd" --date=short | sort | uniq)
 
   for date in $DATES; do
-    week=$(date -j -f "%Y-%m-%d" "$date" +%V | sed 's/^0*//')
-    day=$(date -j -f "%Y-%m-%d" "$date" +%w) # 0 (Sunday) to 6 (Saturday)
+    week=$(date -d "$date" +%V | sed 's/^0*//')
+    day=$(date -d "$date" +%w) # 0 (Sunday) to 6 (Saturday)
     count=$(git log --pretty=format:"%cd" --date=short | grep "$date" | wc -l | xargs)
 
     if ((week < TODAY_WK_NUM)); then
@@ -91,8 +91,8 @@ elif [[ $@ == *"--author"* ]]; then
     for date in $raw_dates; do
       date_format=$(echo $date | cut -d'T' -f1)
 
-      week=$(date -j -f "%Y-%m-%d" "$date_format" +%V | sed 's/^0*//')
-      day=$(date -j -f "%Y-%m-%d" "$date_format" +%w)
+      week=$(date -d "$date_format" +%V | sed 's/^0*//')
+      day=$(date -d "$date_format" +%w)
       count=$(grep -c "$date_format" <<<"$raw_dates")
 
       if [[ $week -lt $TODAY_WK_NUM ]]; then
