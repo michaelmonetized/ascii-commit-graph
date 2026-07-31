@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.0.4
+
+- [x] Fast local path: single `git log` pass, O(1) grid lookup (no per-date recount)
+- [x] Sliding-window week columns (correct across year boundaries)
+- [x] `--author` uses one GitHub GraphQL contribution-calendar call (not N repo APIs)
+- [x] `--author` works even inside a git repo when explicitly passed
+- [x] Portable date handling (GNU + BSD)
+
 ## 1.0.3
 
 - [x] Added --author flag back to protect cd from slowing down
@@ -23,8 +31,5 @@
 
 ## ROADMAP
 
-- [ ] Add color options
-- [ ] Merge main into rc
-- [ ] Create a release for 1.0.3
-
-we'll need to find a way to dim the color for the counts.
+- [ ] Add color options / dim empty cells more clearly
+- [ ] Create a release for 1.0.4

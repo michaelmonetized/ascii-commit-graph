@@ -1,4 +1,4 @@
-# Show a graph of your commits V1.0.2
+# Show a graph of your commits V1.0.4
 
 This is a command line tool to show a graph of your commits as ascii art.
 ![ascii-commit-graph-screenshot](https://raw.githubusercontent.com/michaelmonetized/ascii-commit-graph/master/screenshot.png)
@@ -81,7 +81,7 @@ eval "$(zoxide init zsh)"
 
 ### Author contribution history
 
-when you're not in a git repo you can see the commit history for all the repos you own.
+Shows your GitHub contribution calendar (one API call via `gh`). Works inside or outside a git repo.
 
 ```bash
 ascii-commit-graph --author
