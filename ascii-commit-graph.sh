@@ -23,11 +23,33 @@ for arg in "$@"; do
 done
 
 # ---------------------------------------------------------------------------
-# Repo detection
+# Repo detection (pure bash ancestor walk; skips git fork in common case)
 # ---------------------------------------------------------------------------
+detect_git_repo() {
+  if [[ -n ${GIT_DIR:-} || -n ${GIT_CEILING_DIRECTORIES:-} ]]; then
+    git rev-parse --git-dir >/dev/null 2>&1
+    return
+  fi
+  local dir=$PWD
+  while :; do
+    if [[ -e $dir/.git ]] || { [[ -f $dir/HEAD && -d $dir/objects ]]; }; then
+      return 0
+    fi
+    [[ $dir == "${dir%/*}" ]] && return 1
+    dir=${dir%/*}
+  done
+}
+
 ISGIT=false
-if git rev-parse --git-dir >/dev/null 2>&1; then
-  ISGIT=true
+if ! $AUTHOR || $SHOW_ISSUES || $SHOW_TODOS; then
+  if detect_git_repo; then
+    ISGIT=true
+  fi
+fi
+
+# Fast exit when invoked on non-git directories (e.g. cd/zoxide hooks)
+if ! $ISGIT && ! $AUTHOR; then
+  exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -48,25 +70,33 @@ CELL=''
 GRID_ROWS=6
 GRID_COLS=51
 
-TERM_COLS=$(tput cols 2>/dev/null || echo 80)
+if [[ ${COLUMNS:-} =~ ^[1-9][0-9]*$ ]]; then
+  TERM_COLS=$COLUMNS
+else
+  TERM_COLS=$(tput cols 2>/dev/null || echo 80)
+fi
 
-# Sunday-aligned day-number for "today" (local clock). One date(+%s/%w) pair.
-TODAY_EPOCH=$(date +%s)
-TODAY_DOW=$((10#$(date +%w))) # 0=Sun .. 6=Sat
-THIS_WEEK_ID=$((TODAY_EPOCH / 86400 - TODAY_DOW))
+# Single atomic clock read (zero external date forks on bash >= 4.2)
+if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2))); then
+  printf -v _now '%(%s %w %j %z)T' -1
+else
+  _now=$(date +'%s %w %j %z')
+fi
+_ifs=$IFS; IFS=' '; set -f; set -- $_now; set +f; IFS=$_ifs
+TODAY_EPOCH=$1
+TODAY_DOW=$((10#$2)) # 0=Sun .. 6=Sat
+TODAY_DOY=$((10#$3)) # 1..366
+TODAY_TZ=${4:-+0000}
+
+_tz_sign=1
+[[ ${TODAY_TZ:0:1} == - ]] && _tz_sign=-1
+TZ_OFFSET=$((_tz_sign * (10#${TODAY_TZ:1:2} * 3600 + 10#${TODAY_TZ:3:2} * 60)))
+TODAY_DAY=$(((TODAY_EPOCH + TZ_OFFSET) / 86400))
+THIS_WEEK_ID=$((TODAY_DAY - TODAY_DOW))
 
 if $THIS_YEAR; then
-  year=$(date +%Y)
-  if jan1_epoch=$(date -d "${year}-01-01" +%s 2>/dev/null); then
-    jan1_dow=$((10#$(date -d "${year}-01-01" +%w)))
-  elif jan1_epoch=$(date -j -f "%Y-%m-%d" "${year}-01-01" +%s 2>/dev/null); then
-    jan1_dow=$((10#$(date -j -f "%Y-%m-%d" "${year}-01-01" +%w)))
-  else
-    jan1_epoch=$TODAY_EPOCH
-    jan1_dow=$TODAY_DOW
-  fi
-  year_week_id=$((jan1_epoch / 86400 - jan1_dow))
-  GRID_COLS=$(((THIS_WEEK_ID - year_week_id) / 7))
+  jan1_dow=$((((TODAY_DOW - (TODAY_DOY - 1)) % 7 + 7) % 7))
+  GRID_COLS=$(((TODAY_DOY - 1 - TODAY_DOW + jan1_dow) / 7))
   ((GRID_COLS < 0)) && GRID_COLS=0
 fi
 
@@ -137,37 +167,40 @@ if $AUTHOR; then
 # Local git history — single process, date math done by git + arithmetic
 # ---------------------------------------------------------------------------
 elif $ISGIT; then
-  if [[ -z $(git rev-list -n 1 --all 2>/dev/null) ]]; then
-    branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
-    echo "Branch $branch has no commits"
-    exit 0
-  fi
-
   # Window start: enough days to cover GRID_COLS weeks (+1 day slack)
   since_days=$(((GRID_COLS + 1) * 7 + 1))
-  if since=$(date -d "$since_days days ago" +%Y-%m-%d 2>/dev/null); then
-    :
-  elif since=$(date -v-"${since_days}d" +%Y-%m-%d 2>/dev/null); then
-    :
-  else
-    since=""
-  fi
+  since_epoch=$((TODAY_EPOCH - since_days * 86400))
 
   # tformat adds a trailing newline so the last commit is never dropped by `read`.
   # %s = unix epoch, %w = day of week (0=Sun) — both from the commit author date.
-  log_args=(--pretty=tformat:'%ad' --date=format:'%s %w')
-  [[ -n $since ]] && log_args+=(--since="$since")
+  log_args=(--no-decorate --pretty=tformat:'%ad' --date=format:'%s %w' --since="@$since_epoch")
 
+  git_ok=false
   while read -r epoch day || [[ -n ${epoch:-} ]]; do
+    if [[ ${epoch:-} == OK ]]; then
+      git_ok=true
+      continue
+    fi
     [[ -z ${epoch:-} || -z ${day:-} ]] && continue
     day=$((10#$day))
-    # week_id is the Sunday-aligned day number; convert delta to whole weeks
-    week_id=$((epoch / 86400 - day))
+    # week_id is the Sunday-aligned local day number; convert delta to whole weeks
+    week_id=$(((epoch + TZ_OFFSET) / 86400 - day))
     weeks_ago=$(((THIS_WEEK_ID - week_id) / 7))
     col=$((GRID_COLS - weeks_ago))
     ((col < 0 || col > GRID_COLS)) && continue
     bump "$day,$col" 1
-  done < <(git log "${log_args[@]}")
+  done < <({ git log "${log_args[@]}" 2>/dev/null && printf 'OK\n'; })
+
+  if ! $git_ok; then
+    if ! git rev-parse --git-dir >/dev/null 2>&1; then
+      exit 0
+    fi
+    if [[ -z $(git rev-list -n 1 --all 2>/dev/null) ]]; then
+      branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+      echo "Branch $branch has no commits"
+      exit 0
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------------------------
