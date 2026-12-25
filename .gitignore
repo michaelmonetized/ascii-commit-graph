@@ -1,0 +1,19 @@
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*.key
+
+# Temporary & benchmark files
+*.log
+*.tmp
+*.bak

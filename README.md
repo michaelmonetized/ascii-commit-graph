@@ -69,7 +69,8 @@ zcd() {
     z "$@"
   fi
 
-  ascii-commit-graph --full-width --show-issues --show-todos
+  # Pass COLUMNS to skip spawning tput on every cd; keep --show-issues / --show-todos opt-in
+  COLUMNS=$COLUMNS ascii-commit-graph --full-width
 }
 
 alias cd="zcd"
@@ -101,7 +102,7 @@ runs `gh issue list` and shows the issues in the current directory.
 ascii-commit-graph --show-todos
 ```
 
-runs `rg "(\[\s\]|TODO|BUG|FIXME|ISSUE|HACK|\[\-\])" -g '!*/lib/*' -g '!*/node_modules/*' -g '!*/vendor/*' -NU --color=always` and shows the todos found in the current directory's files.
+runs `rg '\b(?:TODO|BUG|FIXME|ISSUE|HACK)\b|\[ \]|\[-\]' -g '!**/lib/**' -g '!**/node_modules/**' -g '!**/vendor/**' -g '!*.map' -g '!*.min.*' -g '!**/extensions/**' -N --color=always .` and shows the todos found in the current directory's files.
 
 Made with ❤️ by [Michael Hurley D/B/A Hustle Launch](https://www.michaelchurley.com)
 ![hustle-launch-animated](https://github.com/michaelmonetized/ascii-commit-graph/assets/162010215/da2f7c1e-d0b9-48d6-b913-df3c6f40d8c0)

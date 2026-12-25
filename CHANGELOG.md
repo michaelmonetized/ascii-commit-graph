@@ -2,11 +2,14 @@
 
 ## 1.0.4
 
-- [x] Fast local path: single `git log` pass, O(1) grid lookup (no per-date recount)
-- [x] Sliding-window week columns (correct across year boundaries)
-- [x] `--author` uses one GitHub GraphQL contribution-calendar call (not N repo APIs)
+- [x] Fast local path: single `git log --pretty=tformat:%at` streamed into POSIX `awk` with RLE ANSI output
+- [x] Pure-bash git repo detection with zero-fork early exit on non-git directories (`cd` hooks)
+- [x] Zero-fork Bash `printf %T` clock math and `$COLUMNS` reuse (with Bash 3.2 / `tput` fallbacks)
+- [x] Sliding-window week columns (correct across year boundaries and local timezones)
+- [x] `--author` streams one GitHub GraphQL contribution-calendar call directly into `awk`
 - [x] `--author` works even inside a git repo when explicitly passed
-- [x] Portable date handling (GNU + BSD)
+- [x] `--show-todos` streams line-by-line without `-U` full-file buffering and fixes top-level exclude globs
+- [x] Portable POSIX `awk` + Bash 3.2+ support (Linux + macOS)
 
 ## 1.0.3
 
