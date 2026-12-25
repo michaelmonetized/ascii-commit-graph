@@ -53,15 +53,8 @@ if ! $ISGIT && ! $AUTHOR; then
 fi
 
 # ---------------------------------------------------------------------------
-# Colors / glyph (GitHub-style greens)
+# Glyph (colors defined inside awk renderer using GitHub-style 256-color greens)
 # ---------------------------------------------------------------------------
-COLORS=(
-  $'\033[38;5;0m'
-  $'\033[38;5;22m'
-  $'\033[38;5;34m'
-  $'\033[38;5;46m'
-)
-RESET=$'\033[0m'
 CELL=''
 
 # ---------------------------------------------------------------------------
@@ -104,17 +97,58 @@ if $FULL_WIDTH || ((TERM_COLS < GRID_COLS + 1)); then
   GRID_COLS=$((TERM_COLS > 0 ? TERM_COLS - 1 : 0))
 fi
 
-# counts["day,col"] = commit / contribution count
-declare -A counts=()
-
-bump() {
-  local key=$1
-  local n=$2
-  counts[$key]=$((${counts[$key]:-0} + n))
+# ---------------------------------------------------------------------------
+# Single-pass POSIX awk aggregator + run-length-encoded ANSI grid renderer
+# (same buckets as v1: 0 / 1 / 2 / 3+; emits color code only on color change)
+# ---------------------------------------------------------------------------
+render_grid() {
+  local mode=$1
+  awk -v is_git="$mode" -v tz="$TZ_OFFSET" -v tw="$THIS_WEEK_ID" \
+      -v cols="$GRID_COLS" -v rows="$GRID_ROWS" -v cell="$CELL" '
+    BEGIN {
+      s = cols + 1
+      clr[0] = "\033[38;5;0m"
+      clr[1] = "\033[38;5;22m"
+      clr[2] = "\033[38;5;34m"
+      clr[3] = "\033[38;5;46m"
+      rst = "\033[0m"
+    }
+    is_git {
+      if ($0 == "OK") { ok = 1; next }
+      if ($0 == "") next
+      ld = int(($0 + tz) / 86400)
+      d = (ld + 4) % 7
+      if (d < 0) d += 7
+      col = cols - int((tw - (ld - d)) / 7)
+      if (col >= 0 && col <= cols) c[d * s + col]++
+      next
+    }
+    NF >= 3 {
+      d = $1 + 0
+      col = $2 + 0
+      n = $3 + 0
+      if (d >= 0 && d <= rows && col >= 0 && col <= cols) c[d * s + col] += n
+    }
+    END {
+      if (is_git && !ok) exit 1
+      for (r = 0; r <= rows; r++) {
+        line = ""
+        prev = -1
+        base = r * s
+        for (col = 0; col <= cols; col++) {
+          n = c[base + col] + 0
+          k = (n > 2) ? 3 : (n > 1) ? 2 : (n > 0) ? 1 : 0
+          if (k != prev) { line = line clr[k]; prev = k }
+          line = line cell
+        }
+        print line rst
+      }
+    }
+  '
 }
 
 # ---------------------------------------------------------------------------
-# --author (explicit): one GraphQL call for the viewer contribution calendar.
+# --author (explicit): one GraphQL call streamed directly into awk renderer.
 # Takes precedence over local git so the flag always means what it says.
 # ---------------------------------------------------------------------------
 if $AUTHOR; then
@@ -123,7 +157,7 @@ if $AUTHOR; then
     exit 1
   fi
 
-  mapfile -t rows < <(gh api graphql -f query='
+  gh api graphql -f query='
     query {
       viewer {
         contributionsCollection {
@@ -137,61 +171,28 @@ if $AUTHOR; then
           }
         }
       }
-    }' --jq '
+    }' --jq "
       .data.viewer.contributionsCollection.contributionCalendar.weeks
+      | (length - 1 - ${GRID_COLS}) as \$origin
       | to_entries[]
-      | .key as $wi
+      | (.key - \$origin) as \$col
+      | select(\$col >= 0 and \$col <= ${GRID_COLS})
       | .value.contributionDays[]
       | select(.contributionCount > 0)
-      | "\(.weekday) \($wi) \(.contributionCount)"
-    ' 2>/dev/null)
-
-  if ((${#rows[@]} > 0)); then
-    max_wi=0
-    for line in "${rows[@]}"; do
-      read -r _ wi _ <<<"$line"
-      ((wi > max_wi)) && max_wi=$wi
-    done
-    # GitHub's last week aligns with our rightmost column
-    origin=$((max_wi - GRID_COLS))
-
-    for line in "${rows[@]}"; do
-      read -r day wi count <<<"$line"
-      col=$((wi - origin))
-      ((col < 0 || col > GRID_COLS)) && continue
-      bump "$day,$col" "$count"
-    done
-  fi
+      | \"\(.weekday) \(\$col) \(.contributionCount)\"
+    " 2>/dev/null | render_grid 0
 
 # ---------------------------------------------------------------------------
-# Local git history — single process, date math done by git + arithmetic
+# Local git history — single git log (%at) streamed directly into awk renderer
 # ---------------------------------------------------------------------------
 elif $ISGIT; then
   # Window start: enough days to cover GRID_COLS weeks (+1 day slack)
   since_days=$(((GRID_COLS + 1) * 7 + 1))
   since_epoch=$((TODAY_EPOCH - since_days * 86400))
 
-  # tformat adds a trailing newline so the last commit is never dropped by `read`.
-  # %s = unix epoch, %w = day of week (0=Sun) — both from the commit author date.
-  log_args=(--no-decorate --pretty=tformat:'%ad' --date=format:'%s %w' --since="@$since_epoch")
+  log_args=(--no-decorate --pretty=tformat:'%at' --since="@$since_epoch")
 
-  git_ok=false
-  while read -r epoch day || [[ -n ${epoch:-} ]]; do
-    if [[ ${epoch:-} == OK ]]; then
-      git_ok=true
-      continue
-    fi
-    [[ -z ${epoch:-} || -z ${day:-} ]] && continue
-    day=$((10#$day))
-    # week_id is the Sunday-aligned local day number; convert delta to whole weeks
-    week_id=$(((epoch + TZ_OFFSET) / 86400 - day))
-    weeks_ago=$(((THIS_WEEK_ID - week_id) / 7))
-    col=$((GRID_COLS - weeks_ago))
-    ((col < 0 || col > GRID_COLS)) && continue
-    bump "$day,$col" 1
-  done < <({ git log "${log_args[@]}" 2>/dev/null && printf 'OK\n'; })
-
-  if ! $git_ok; then
+  if ! { git log "${log_args[@]}" 2>/dev/null && printf 'OK\n'; } | render_grid 1; then
     if ! git rev-parse --git-dir >/dev/null 2>&1; then
       exit 0
     fi
@@ -201,29 +202,6 @@ elif $ISGIT; then
       exit 0
     fi
   fi
-fi
-
-# ---------------------------------------------------------------------------
-# Render (same buckets as v1: 0 / 1 / 2 / 3+)
-# ---------------------------------------------------------------------------
-if $ISGIT || $AUTHOR; then
-  for ((row = 0; row <= GRID_ROWS; row++)); do
-    line=""
-    for ((col = 0; col <= GRID_COLS; col++)); do
-      count=${counts[$row,$col]:-0}
-      if ((count > 2)); then
-        color=3
-      elif ((count > 1)); then
-        color=2
-      elif ((count > 0)); then
-        color=1
-      else
-        color=0
-      fi
-      line+="${COLORS[$color]}${CELL}${RESET}"
-    done
-    printf '%b\n' "$line"
-  done
 fi
 
 # ---------------------------------------------------------------------------
