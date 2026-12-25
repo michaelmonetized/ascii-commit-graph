@@ -212,9 +212,9 @@ if $ISGIT; then
     gh issue list 2>/dev/null
   fi
   if $SHOW_TODOS; then
-    rg '\W(\[\s\]|TODO|BUG|FIXME|ISSUE|HACK|\[\-\])\W' \
-      -g '!*/lib/*' -g '!*/node_modules/*' -g '!*/vendor/*' \
-      -g '!*.map' -g '!*.min.*' -g '!*/extensions/*' \
-      -NU --color=always
+    rg '\b(?:TODO|BUG|FIXME|ISSUE|HACK)\b|\[ \]|\[-\]' \
+      -g '!**/lib/**' -g '!**/node_modules/**' -g '!**/vendor/**' \
+      -g '!*.map' -g '!*.min.*' -g '!**/extensions/**' \
+      -N --color=always . || [[ $? -eq 1 ]]
   fi
 fi
