@@ -13,7 +13,10 @@ Thumbs.db
 *.pem
 *.key
 
-# Temporary & benchmark files
+# Temporary, cache & benchmark files
 *.log
 *.tmp
+*.tmp.*
 *.bak
+*.cache
+.cache/
