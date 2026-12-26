@@ -328,16 +328,88 @@ render_grid() {
 }
 
 # ---------------------------------------------------------------------------
-# --author (explicit): one GraphQL call streamed directly into awk renderer.
-# Takes precedence over local git so the flag always means what it says.
+# Pre-evaluate cache hits & concurrency plan so multi-flag cold runs overlap
+# network (gh), git log, and ripgrep while keeping warm/single runs zero-fork.
 # ---------------------------------------------------------------------------
+WORK_TMP=""
+issues_pid=""
+todos_pid=""
+cleanup_work_tmp() {
+  [[ -n $issues_pid ]] && kill "$issues_pid" 2>/dev/null
+  [[ -n $todos_pid ]] && kill "$todos_pid" 2>/dev/null
+  [[ -n $issues_pid || -n $todos_pid ]] && wait 2>/dev/null
+  [[ -n $WORK_TMP ]] && rm -rf "$WORK_TMP" 2>/dev/null
+}
+
+# Helper: run --show-issues (cache write + output to stdout or given file)
+run_issues_fetch() {
+  local out_file=${1:-} tty_flag=${2:-0}
+  local _tmp _rc
+  if [[ -n $issues_cache_file ]] && { [[ -d $CACHE_DIR ]] || mkdir -p "$CACHE_DIR" 2>/dev/null; }; then
+    _tmp="$issues_cache_file.tmp.$$"
+    if printf '%s %s\n' "$TODAY_EPOCH" "$issues_cache_key" > "$_tmp" 2>/dev/null; then
+      if ((tty_flag)); then
+        GH_NO_UPDATE_NOTIFIER=1 GH_FORCE_TTY="$TERM_COLS" gh issue list 2>/dev/null >> "$_tmp"
+      else
+        GH_NO_UPDATE_NOTIFIER=1 gh issue list 2>/dev/null >> "$_tmp"
+      fi
+      _rc=$?
+      if ((_rc == 0)); then
+        if mv -f "$_tmp" "$issues_cache_file" 2>/dev/null; then
+          if [[ -n $out_file ]]; then
+            print_cache_body "$issues_cache_file" > "$out_file"
+          else
+            print_cache_body "$issues_cache_file"
+          fi
+        else
+          if [[ -n $out_file ]]; then
+            print_cache_body "$_tmp" > "$out_file"
+          else
+            print_cache_body "$_tmp"
+          fi
+          rm -f "$_tmp" 2>/dev/null
+        fi
+      else
+        rm -f "$_tmp" 2>/dev/null
+      fi
+      return 0
+    fi
+  fi
+  if [[ -n $out_file ]]; then
+    if ((tty_flag)); then
+      GH_NO_UPDATE_NOTIFIER=1 GH_FORCE_TTY="$TERM_COLS" gh issue list 2>/dev/null > "$out_file"
+    else
+      GH_NO_UPDATE_NOTIFIER=1 gh issue list 2>/dev/null > "$out_file"
+    fi
+  else
+    GH_NO_UPDATE_NOTIFIER=1 gh issue list 2>/dev/null
+  fi
+}
+
+# Helper: run --show-todos (streams line-by-line; skips vendor/lockfiles)
+run_todos_scan() {
+  rg '\b(?:TODO|BUG|FIXME|ISSUE|HACK)\b|\[ \]|\[-\]' \
+    -g '!**/lib/**' -g '!**/node_modules/**' -g '!**/vendor/**' \
+    -g '!*.map' -g '!*.min.*' -g '!**/extensions/**' \
+    -g '!package-lock.json' -g '!pnpm-lock.yaml' -g '!yarn.lock' \
+    -g '!bun.lock' -g '!Cargo.lock' \
+    -N --color=always .
+}
+
+# Check --author cache / prerequisites upfront
+author_cache_hit=false
+author_cache_file=""
+author_cache_key=""
+git_cache_hit=false
+git_cache_file=""
+git_cache_key=""
+heatmap_cold=false
+
 if $AUTHOR; then
   if ! command -v gh >/dev/null 2>&1; then
     echo "gh is required for --author" >&2
     exit 1
   fi
-
-  author_cache_hit=false
   if ! $NO_CACHE && ((AUTHOR_CACHE_TTL > 0)); then
     sanitize_cache_key "${GH_HOST:-github.com}"
     author_cache_file="$CACHE_DIR/author_${REPLY}.cache"
@@ -346,55 +418,8 @@ if $AUTHOR; then
       author_cache_hit=true
     fi
   fi
-
-  if ! $author_cache_hit; then
-    if author_data=$(GH_NO_UPDATE_NOTIFIER=1 gh api graphql -f query='
-      query {
-        viewer {
-          contributionsCollection {
-            contributionCalendar {
-              weeks {
-                contributionDays {
-                  contributionCount
-                  weekday
-                }
-              }
-            }
-          }
-        }
-      }' --jq "
-        .data.viewer.contributionsCollection.contributionCalendar.weeks
-        | (length - 1 - ${GRID_COLS}) as \$origin
-        | to_entries[]
-        | (.key - \$origin) as \$col
-        | select(\$col >= 0 and \$col <= ${GRID_COLS})
-        | .value.contributionDays[]
-        | select(.contributionCount > 0)
-        | \"\(.weekday) \(\$col) \(.contributionCount)\"
-      " 2>/dev/null); then
-      if grid_out=$(printf '%s\n' "$author_data" | render_grid 0); then
-        printf '%s\n' "$grid_out"
-        if ! $NO_CACHE && ((AUTHOR_CACHE_TTL > 0)); then
-          if [[ -d $CACHE_DIR ]] || mkdir -p "$CACHE_DIR" 2>/dev/null; then
-            _tmp="$author_cache_file.tmp.$$"
-            if printf '%s %s\n%s\n' "$TODAY_EPOCH" "$author_cache_key" "$grid_out" > "$_tmp" 2>/dev/null; then
-              mv -f "$_tmp" "$author_cache_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
-            fi
-          fi
-        fi
-      fi
-    else
-      render_grid 0 </dev/null
-    fi
-  fi
-
-# ---------------------------------------------------------------------------
-# Local git history — single git log (%at) streamed directly into awk renderer
-# ---------------------------------------------------------------------------
+  $author_cache_hit || heatmap_cold=true
 elif $ISGIT; then
-  git_cache_hit=false
-  git_cache_file=""
-  git_cache_key=""
   if ! $NO_CACHE && resolve_head_oid; then
     head_oid=$REPLY
     sanitize_cache_key "$GIT_DIR_RESOLVED"
@@ -404,34 +429,159 @@ elif $ISGIT; then
       git_cache_hit=true
     fi
   fi
+  $git_cache_hit || heatmap_cold=true
+fi
 
-  if ! $git_cache_hit; then
-    # Window start: enough days to cover GRID_COLS weeks (+1 day slack)
-    since_days=$(((GRID_COLS + 1) * 7 + 1))
-    since_epoch=$((TODAY_EPOCH - since_days * 86400))
-
-    log_args=(--no-decorate --pretty=tformat:'%at' --since="@$since_epoch")
-
-    if [[ -n $git_cache_file ]]; then
-      if grid_out=$({ git log "${log_args[@]}" 2>/dev/null && printf 'OK\n'; } | render_grid 1); then
-        printf '%s\n' "$grid_out"
-        if [[ -d $CACHE_DIR ]] || mkdir -p "$CACHE_DIR" 2>/dev/null; then
-          _tmp="$git_cache_file.tmp.$$"
-          if printf '%s\n%s\n' "$git_cache_key" "$grid_out" > "$_tmp" 2>/dev/null; then
-            mv -f "$_tmp" "$git_cache_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+# Check --show-issues eligibility & cache upfront
+issues_needed=false
+issues_cache_hit=false
+issues_cache_file=""
+issues_cache_key=""
+issues_tty_flag=0
+if $ISGIT && $SHOW_ISSUES && command -v gh >/dev/null 2>&1; then
+  issues_repo_key=${GH_REPO:-}
+  _remote_ok=true
+  if [[ -z $issues_repo_key ]]; then
+    detect_git_remote
+    _remote_rc=$?
+    if ((_remote_rc == 1)); then
+      _remote_ok=false
+    elif ((_remote_rc == 0)); then
+      issues_repo_key=$GIT_REMOTE_URL
+    else
+      issues_repo_key=$PWD
+    fi
+  fi
+  if $_remote_ok; then
+    issues_needed=true
+    if [[ -t 1 ]]; then
+      issues_tty_flag=1
+      _tty_key="1:${TERM_COLS}"
+    else
+      _tty_key="0"
+    fi
+    if ! $NO_CACHE && ((ISSUES_CACHE_TTL > 0)); then
+      sanitize_cache_key "${GH_HOST:-github.com}_${issues_repo_key}"
+      issues_cache_file="$CACHE_DIR/issues_${REPLY}.cache"
+      issues_cache_key="v1:${_tty_key}:${issues_repo_key}"
+      # If heatmap is already printed (cache hit), serve cached issues immediately
+      if ! $heatmap_cold; then
+        if read_ttl_cache "$issues_cache_file" "$issues_cache_key" "$ISSUES_CACHE_TTL"; then
+          issues_cache_hit=true
+        fi
+      elif [[ -r $issues_cache_file ]]; then
+        # Peek TTL header without printing yet (heatmap prints first)
+        if IFS= read -r _ihdr < "$issues_cache_file"; then
+          _its=${_ihdr%% *}
+          _ikey=${_ihdr#* }
+          if [[ $_its =~ ^[0-9]+$ && $_ikey == "$issues_cache_key" ]] \
+             && ((TODAY_EPOCH - _its >= 0 && TODAY_EPOCH - _its < ISSUES_CACHE_TTL)); then
+            issues_cache_hit=true
           fi
         fi
-      else
-        if ! git rev-parse --git-dir >/dev/null 2>&1; then
-          exit 0
-        fi
-        if [[ -z $(git rev-list -n 1 --all 2>/dev/null) ]]; then
-          branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
-          echo "Branch $branch has no commits"
-          exit 0
+      fi
+    fi
+  fi
+fi
+
+issues_cold=false
+$issues_needed && ! $issues_cache_hit && issues_cold=true
+
+todos_needed=false
+if $ISGIT && $SHOW_TODOS; then
+  if ! command -v rg >/dev/null 2>&1; then
+    echo "rg is required for --show-todos" >&2
+    exit 1
+  fi
+  todos_needed=true
+fi
+
+# Start background workers only when a cold network call (gh) overlaps with
+# at least one other cold stage (avoids mktemp/subshell overhead on fast local runs)
+cold_stages=0
+has_cold_network=false
+$heatmap_cold && cold_stages=$((cold_stages + 1))
+$issues_cold && cold_stages=$((cold_stages + 1))
+$todos_needed && cold_stages=$((cold_stages + 1))
+if { $AUTHOR && $heatmap_cold; } || $issues_cold; then
+  has_cold_network=true
+fi
+
+if $has_cold_network && ((cold_stages >= 2)); then
+  WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ascii-commit-graph.XXXXXX")
+  trap cleanup_work_tmp EXIT INT TERM
+  if $heatmap_cold && $issues_cold; then
+    run_issues_fetch "$WORK_TMP/issues.out" "$issues_tty_flag" &
+    issues_pid=$!
+  fi
+  if $todos_needed; then
+    (
+      run_todos_scan > "$WORK_TMP/todos.out"
+      printf '%s\n' "$?" > "$WORK_TMP/todos.rc"
+    ) &
+    todos_pid=$!
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Stage 1: Heatmap (--author or local git)
+# ---------------------------------------------------------------------------
+if $AUTHOR && $heatmap_cold; then
+  if author_data=$(GH_NO_UPDATE_NOTIFIER=1 gh api graphql -f query='
+    query {
+      viewer {
+        contributionsCollection {
+          contributionCalendar {
+            weeks {
+              contributionDays {
+                contributionCount
+                weekday
+              }
+            }
+          }
+        }
+      }
+    }' --jq "
+      .data.viewer.contributionsCollection.contributionCalendar.weeks
+      | (length - 1 - ${GRID_COLS}) as \$origin
+      | to_entries[]
+      | (.key - \$origin) as \$col
+      | select(\$col >= 0 and \$col <= ${GRID_COLS})
+      | .value.contributionDays[]
+      | select(.contributionCount > 0)
+      | \"\(.weekday) \(\$col) \(.contributionCount)\"
+    " 2>/dev/null); then
+    if grid_out=$(printf '%s\n' "$author_data" | render_grid 0); then
+      printf '%s\n' "$grid_out"
+      if ! $NO_CACHE && ((AUTHOR_CACHE_TTL > 0)); then
+        if [[ -d $CACHE_DIR ]] || mkdir -p "$CACHE_DIR" 2>/dev/null; then
+          _tmp="$author_cache_file.tmp.$$"
+          if printf '%s %s\n%s\n' "$TODAY_EPOCH" "$author_cache_key" "$grid_out" > "$_tmp" 2>/dev/null; then
+            mv -f "$_tmp" "$author_cache_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+          fi
         fi
       fi
-    elif ! { git log "${log_args[@]}" 2>/dev/null && printf 'OK\n'; } | render_grid 1; then
+    fi
+  else
+    render_grid 0 </dev/null
+  fi
+elif $ISGIT && $heatmap_cold; then
+  # Window start: enough days to cover GRID_COLS weeks (+1 day slack)
+  since_days=$(((GRID_COLS + 1) * 7 + 1))
+  since_epoch=$((TODAY_EPOCH - since_days * 86400))
+
+  log_args=(--no-decorate --pretty=tformat:'%at' --since="@$since_epoch")
+
+  if [[ -n $git_cache_file ]]; then
+    if grid_out=$({ git log "${log_args[@]}" 2>/dev/null && printf 'OK\n'; } | render_grid 1); then
+      printf '%s\n' "$grid_out"
+      if [[ -d $CACHE_DIR ]] || mkdir -p "$CACHE_DIR" 2>/dev/null; then
+        _tmp="$git_cache_file.tmp.$$"
+        if printf '%s\n%s\n' "$git_cache_key" "$grid_out" > "$_tmp" 2>/dev/null; then
+          mv -f "$_tmp" "$git_cache_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+        fi
+      fi
+    else
       if ! git rev-parse --git-dir >/dev/null 2>&1; then
         exit 0
       fi
@@ -441,78 +591,46 @@ elif $ISGIT; then
         exit 0
       fi
     fi
+  elif ! { git log "${log_args[@]}" 2>/dev/null && printf 'OK\n'; } | render_grid 1; then
+    if ! git rev-parse --git-dir >/dev/null 2>&1; then
+      exit 0
+    fi
+    if [[ -z $(git rev-list -n 1 --all 2>/dev/null) ]]; then
+      branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+      echo "Branch $branch has no commits"
+      exit 0
+    fi
   fi
 fi
 
 # ---------------------------------------------------------------------------
-# Optional extras (opt-in only — keeps default/cd-hook path fast)
+# Stage 2: Optional --show-issues (deterministic order after heatmap)
 # ---------------------------------------------------------------------------
-if $ISGIT; then
-  if $SHOW_ISSUES && command -v gh >/dev/null 2>&1; then
-    issues_repo_key=${GH_REPO:-}
-    run_issues=true
-    if [[ -z $issues_repo_key ]]; then
-      detect_git_remote
-      _remote_rc=$?
-      if ((_remote_rc == 1)); then
-        run_issues=false
-      elif ((_remote_rc == 0)); then
-        issues_repo_key=$GIT_REMOTE_URL
-      else
-        issues_repo_key=$PWD
-      fi
-    fi
-
-    if $run_issues; then
-      if [[ -t 1 ]]; then
-        _tty_key="1:${TERM_COLS}"
-      else
-        _tty_key="0"
-      fi
-      issues_cache_hit=false
-      issues_cache_file=""
-      issues_cache_key=""
-      if ! $NO_CACHE && ((ISSUES_CACHE_TTL > 0)); then
-        sanitize_cache_key "${GH_HOST:-github.com}_${issues_repo_key}"
-        issues_cache_file="$CACHE_DIR/issues_${REPLY}.cache"
-        issues_cache_key="v1:${_tty_key}:${issues_repo_key}"
-        if read_ttl_cache "$issues_cache_file" "$issues_cache_key" "$ISSUES_CACHE_TTL"; then
-          issues_cache_hit=true
-        fi
-      fi
-
-      if ! $issues_cache_hit; then
-        if [[ -n $issues_cache_file ]] && { [[ -d $CACHE_DIR ]] || mkdir -p "$CACHE_DIR" 2>/dev/null; }; then
-          _tmp="$issues_cache_file.tmp.$$"
-          if printf '%s %s\n' "$TODAY_EPOCH" "$issues_cache_key" > "$_tmp" 2>/dev/null; then
-            if [[ -t 1 ]]; then
-              GH_NO_UPDATE_NOTIFIER=1 GH_FORCE_TTY="$TERM_COLS" gh issue list 2>/dev/null >> "$_tmp"
-            else
-              GH_NO_UPDATE_NOTIFIER=1 gh issue list 2>/dev/null >> "$_tmp"
-            fi
-            if (($? == 0)); then
-              if mv -f "$_tmp" "$issues_cache_file" 2>/dev/null; then
-                print_cache_body "$issues_cache_file"
-              else
-                print_cache_body "$_tmp"
-                rm -f "$_tmp" 2>/dev/null
-              fi
-            else
-              rm -f "$_tmp" 2>/dev/null
-            fi
-          else
-            GH_NO_UPDATE_NOTIFIER=1 gh issue list 2>/dev/null
-          fi
-        else
-          GH_NO_UPDATE_NOTIFIER=1 gh issue list 2>/dev/null
-        fi
-      fi
-    fi
+if $issues_needed; then
+  if [[ -n $issues_pid ]]; then
+    wait "$issues_pid" 2>/dev/null || true
+    issues_pid=""
+    [[ -s $WORK_TMP/issues.out ]] && cat "$WORK_TMP/issues.out"
+  elif $issues_cache_hit; then
+    # Only print here if not already emitted during heatmap-hit fast path
+    $heatmap_cold && print_cache_body "$issues_cache_file"
+  else
+    run_issues_fetch "" "$issues_tty_flag"
   fi
-  if $SHOW_TODOS; then
-    rg '\b(?:TODO|BUG|FIXME|ISSUE|HACK)\b|\[ \]|\[-\]' \
-      -g '!**/lib/**' -g '!**/node_modules/**' -g '!**/vendor/**' \
-      -g '!*.map' -g '!*.min.*' -g '!**/extensions/**' \
-      -N --color=always . || [[ $? -eq 1 ]]
+fi
+
+# ---------------------------------------------------------------------------
+# Stage 3: Optional --show-todos (deterministic order after issues)
+# ---------------------------------------------------------------------------
+if $todos_needed; then
+  if [[ -n $todos_pid ]]; then
+    wait "$todos_pid" 2>/dev/null || true
+    todos_pid=""
+    [[ -s $WORK_TMP/todos.out ]] && cat "$WORK_TMP/todos.out"
+    _todos_rc=0
+    [[ -r $WORK_TMP/todos.rc ]] && IFS= read -r _todos_rc < "$WORK_TMP/todos.rc"
+    ((_todos_rc == 0 || _todos_rc == 1)) || exit "$_todos_rc"
+  else
+    run_todos_scan || [[ $? -eq 1 ]]
   fi
 fi
