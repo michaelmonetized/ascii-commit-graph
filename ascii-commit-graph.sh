@@ -586,7 +586,7 @@ elif $ISGIT && $heatmap_cold; then
         exit 0
       fi
       if [[ -z $(git rev-list -n 1 --all 2>/dev/null) ]]; then
-        branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+        branch=$(git symbolic-ref --short HEAD 2>/dev/null || echo "unknown")
         echo "Branch $branch has no commits"
         exit 0
       fi
@@ -596,7 +596,7 @@ elif $ISGIT && $heatmap_cold; then
       exit 0
     fi
     if [[ -z $(git rev-list -n 1 --all 2>/dev/null) ]]; then
-      branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+      branch=$(git symbolic-ref --short HEAD 2>/dev/null || echo "unknown")
       echo "Branch $branch has no commits"
       exit 0
     fi

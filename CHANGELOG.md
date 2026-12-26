@@ -2,13 +2,17 @@
 
 ## 1.0.4
 
+- [x] Pure-bash XDG cache with exact `HEAD` OID invalidation for local git heatmaps (normal repos, worktrees, bare repos, `packed-refs`) and TTL caching for `--author` / `--show-issues` (`--no-cache` opt-out)
+- [x] Pure-bash `.git/config` remote pre-check skips spawning `gh issue list` on remote-less local repos
+- [x] Parallel cold multi-flag execution overlaps `gh` network calls with local `git log` and `--show-todos` `rg` scans while preserving deterministic output order
 - [x] Fast local path: single `git log --pretty=tformat:%at` streamed into POSIX `awk` with RLE ANSI output
 - [x] Pure-bash git repo detection with zero-fork early exit on non-git directories (`cd` hooks)
 - [x] Zero-fork Bash `printf %T` clock math and `$COLUMNS` reuse (with Bash 3.2 / `tput` fallbacks)
 - [x] Sliding-window week columns (correct across year boundaries and local timezones)
 - [x] `--author` streams one GitHub GraphQL contribution-calendar call directly into `awk`
 - [x] `--author` works even inside a git repo when explicitly passed
-- [x] `--show-todos` streams line-by-line without `-U` full-file buffering and fixes top-level exclude globs
+- [x] `--show-todos` streams line-by-line without `-U` full-file buffering, fixes top-level exclude globs, and skips lockfiles
+- [x] Fast self-contained test suite (`scripts/test.sh`) and interleaved `git fast-import` benchmark harness (`scripts/bench.sh`)
 - [x] Portable POSIX `awk` + Bash 3.2+ support (Linux + macOS)
 
 ## 1.0.3

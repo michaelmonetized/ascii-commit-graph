@@ -102,7 +102,32 @@ runs `gh issue list` and shows the issues in the current directory.
 ascii-commit-graph --show-todos
 ```
 
-runs `rg '\b(?:TODO|BUG|FIXME|ISSUE|HACK)\b|\[ \]|\[-\]' -g '!**/lib/**' -g '!**/node_modules/**' -g '!**/vendor/**' -g '!*.map' -g '!*.min.*' -g '!**/extensions/**' -N --color=always .` and shows the todos found in the current directory's files.
+runs `rg '\b(?:TODO|BUG|FIXME|ISSUE|HACK)\b|\[ \]|\[-\]' -g '!**/lib/**' -g '!**/node_modules/**' -g '!**/vendor/**' -g '!*.map' -g '!*.min.*' -g '!**/extensions/**' -g '!package-lock.json' -g '!pnpm-lock.yaml' -g '!yarn.lock' -g '!bun.lock' -g '!Cargo.lock' -N --color=always .` and shows the todos found in the current directory's files.
+
+### Caching & bypassing cache
+
+To keep shell hooks and repeated invocations fast, rendered output is cached in `${XDG_CACHE_HOME:-$HOME/.cache}/ascii-commit-graph` using pure Bash (zero external forks on cache hits):
+
+- **Local git heatmap**: keyed by `HEAD` commit SHA + day + timezone + width (exact invalidation on every commit/checkout/rebase).
+- **`--author` / `--show-issues`**: TTL-cached (defaults: `300s` for `--author`, `120s` for `--show-issues`). Remote-less local repos skip `gh issue list` automatically.
+- **Parallel cold multi-flag runs**: when a cold `gh` call runs alongside local git or `--show-todos`, stages execute concurrently and print in deterministic order (`heatmap` -> `issues` -> `todos`).
+
+```bash
+# Force fresh fetch (skip cache read/write)
+ascii-commit-graph --author --no-cache
+
+# Override TTLs or cache directory
+ASCII_COMMIT_GRAPH_CACHE_TTL=600 ascii-commit-graph --author
+ASCII_COMMIT_GRAPH_ISSUES_CACHE_TTL=60 ascii-commit-graph --show-issues
+ASCII_COMMIT_GRAPH_NO_CACHE=1 ascii-commit-graph
+```
+
+## Development & Benchmarking
+
+```bash
+./scripts/test.sh            # Fast self-contained verification suite (~1s)
+./scripts/bench.sh HEAD~1    # Interleaved before/after benchmark with 10k-commit fast-import fixture
+```
 
 Made with ❤️ by [Michael Hurley D/B/A Hustle Launch](https://www.michaelchurley.com)
 ![hustle-launch-animated](https://github.com/michaelmonetized/ascii-commit-graph/assets/162010215/da2f7c1e-d0b9-48d6-b913-df3c6f40d8c0)
